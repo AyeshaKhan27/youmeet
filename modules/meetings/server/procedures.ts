@@ -1,4 +1,14 @@
-import { and, count, desc, eq, getTableColumns, ilike, sql } from "drizzle-orm";
+import {
+  and,
+  count,
+  desc,
+  eq,
+  getTableColumns,
+  ilike,
+  inArray,
+  sql,
+} from "drizzle-orm";
+import JSONL from "jsonl-parse-stringify";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import {
@@ -8,14 +18,17 @@ import {
   MIN_PAGE_SIZE,
 } from "@/constants";
 import { db } from "@/db";
-import { agents, meetings } from "@/db/schema";
+import { agents, meetings, user } from "@/db/schema";
 import { generateAvatarUri } from "@/lib/avatar";
 import { getStreamVideoClient } from "@/lib/stream-video";
 import {
   meetingsInsertSchema,
   meetingsUpdateSchema,
 } from "@/modules/meetings/schemas";
-import { MeetingStatus } from "@/modules/meetings/types";
+import {
+  MeetingStatus,
+  type StreamTranscriptItem,
+} from "@/modules/meetings/types";
 import { createTRPCRouter, protectedProcedure } from "@/trpc/init";
 
 type MeetingRow = typeof meetings.$inferSelect;
@@ -25,7 +38,94 @@ type MeetingWithDetails = MeetingRow & {
   duration: number;
 };
 
+type TranscriptWithSpeaker = StreamTranscriptItem & {
+  user: {
+    name: string;
+    image: string;
+  };
+};
+
 export const meetingsRouter = createTRPCRouter({
+  getTranscript: protectedProcedure
+    .input(z.object({ id: z.string() }))
+    .query(async ({ ctx, input }): Promise<TranscriptWithSpeaker[]> => {
+      const [existingMeeting] = await db
+        .select()
+        .from(meetings)
+        .where(
+          and(
+            eq(meetings.id, input.id),
+            eq(meetings.userId, ctx.auth.user.id),
+          ),
+        );
+
+      if (!existingMeeting) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Meeting not found",
+        });
+      }
+
+      if (!existingMeeting.transcriptUrl) {
+        return [];
+      }
+
+      const transcript = await fetch(existingMeeting.transcriptUrl)
+        .then((res) => res.text())
+        .then((text) => JSONL.parse<StreamTranscriptItem>(text))
+        .catch(() => [] as StreamTranscriptItem[]);
+
+      const speakerIds = [
+        ...new Set(transcript.map((item) => item.speaker_id)),
+      ];
+
+      if (speakerIds.length === 0) {
+        return [];
+      }
+
+      const userSpeakers = await db
+        .select()
+        .from(user)
+        .where(inArray(user.id, speakerIds))
+        .then((users) =>
+          users.map((u) => ({
+            ...u,
+            image:
+              u.image ??
+              generateAvatarUri({ seed: u.name, variant: "initials" }),
+          })),
+        );
+
+      const agentSpeakers = await db
+        .select()
+        .from(agents)
+        .where(inArray(agents.id, speakerIds))
+        .then((agentRows) =>
+          agentRows.map((a) => ({
+            ...a,
+            image: generateAvatarUri({
+              seed: a.name,
+              variant: "botttsNeutral",
+            }),
+          })),
+        );
+
+      const speakers = [...userSpeakers, ...agentSpeakers];
+
+      return transcript.map((item) => {
+        const speaker = speakers.find((s) => s.id === item.speaker_id);
+        return {
+          ...item,
+          user: {
+            name: speaker?.name ?? "Unknown",
+            image:
+              speaker?.image ??
+              generateAvatarUri({ seed: "Unknown", variant: "initials" }),
+          },
+        };
+      });
+    }),
+
   getOne: protectedProcedure
     .input(z.object({ id: z.string() }))
     .query(async ({ ctx, input }): Promise<MeetingWithDetails> => {
